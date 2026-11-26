@@ -11,6 +11,9 @@ import com.example.fieldcapture.device.MockGlassesManager
 import com.example.fieldcapture.device.CameraSessionManager
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 
 @Composable
 fun FieldCaptureScreen(
@@ -32,6 +35,7 @@ fun FieldCaptureScreen(
     val sessionStatus by cameraManager.sessionStatus.collectAsState()
     val streamStatus by cameraManager.streamStatus.collectAsState()
     val frameCount by cameraManager.frameCount.collectAsState()
+    val preview by cameraManager.preview.collectAsState()
     val cameraError by cameraManager.error.collectAsState()
 
     var deviceId by remember { mutableStateOf<String?>(null) }
@@ -159,6 +163,19 @@ fun FieldCaptureScreen(
                 Text("Session: $sessionStatus")
                 Text("Stream: $streamStatus")
                 Text("Frames received: $frameCount")
+                preview?.let { bitmap ->
+    Image(
+        bitmap = bitmap.asImageBitmap(),
+        contentDescription = "Live camera preview",
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(
+                bitmap.width.toFloat() /
+                    bitmap.height.toFloat()
+            ),
+        contentScale = ContentScale.Fit
+    )
+}
 
                 if (streamStatus == "STREAMING") {
                     Text(

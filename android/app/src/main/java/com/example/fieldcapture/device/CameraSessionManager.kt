@@ -1,5 +1,8 @@
+
 package com.example.fieldcapture.device
 
+import android.graphics.Bitmap
+import android.os.SystemClock
 import android.util.Log
 import com.meta.wearable.dat.camera.Camera
 import com.meta.wearable.dat.camera.Stream
@@ -42,6 +45,9 @@ class CameraSessionManager {
     private val _frameCount = MutableStateFlow(0L)
     val frameCount = _frameCount.asStateFlow()
 
+    private val _preview = MutableStateFlow<Bitmap?>(null)
+    val preview = _preview.asStateFlow()
+
     private val _error = MutableStateFlow<String?>(null)
     val error = _error.asStateFlow()
 
@@ -50,6 +56,7 @@ class CameraSessionManager {
 
         _error.value = null
         _frameCount.value = 0
+        _preview.value = null
         _sessionStatus.value = "STARTING"
 
         Wearables.createSession(AutoDeviceSelector())
@@ -165,11 +172,42 @@ class CameraSessionManager {
         frameJob = scope.launch(Dispatchers.Default) {
 
             var count = 0L
+            var lastPreviewTime = 0L
 
             activeStream.videoStream.collect { frame ->
 
                 count++
                 _frameCount.value = count
+
+                val now = SystemClock.elapsedRealtime()
+
+                if (!frame.isCompressed &&
+                    now - lastPreviewTime >= 200L
+                ) {
+                    lastPreviewTime = now
+
+                    try {
+                        val bitmap =
+                            FrameConverter.toGrayscaleBitmap(
+                                frame.buffer,
+                                frame.width,
+                                frame.height
+                            )
+
+                        withContext(Dispatchers.Main.immediate) {
+                            if (stream === activeStream &&
+                                _sessionStatus.value != "STOPPING"
+                            ) {
+                                _preview.value = bitmap
+                            }
+                        }
+
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Preview conversion failed", e)
+                    }
+                }
 
                 if (count == 1L || count % 30L == 0L) {
                     Log.i(
@@ -213,6 +251,7 @@ class CameraSessionManager {
 
         _sessionStatus.value = "STOPPED"
         _streamStatus.value = "STOPPED"
+        _preview.value = null
 
         Log.i(TAG, "Session resources released")
     }
