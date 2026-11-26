@@ -8,6 +8,7 @@ import com.meta.wearable.dat.mockdevice.api.MockDeviceKitConfig
 import com.meta.wearable.dat.mockdevice.api.MockGlasses
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.meta.wearable.dat.mockdevice.api.camera.CameraFacing
 
 class MockGlassesManager(context: Context) {
 
@@ -43,6 +44,7 @@ class MockGlassesManager(context: Context) {
                 device.powerOn()
                 device.unfold()
                 device.don()
+                device.services.camera.setCameraFeed(CameraFacing.BACK)
 
                 val id = device.deviceIdentifier.identifier
 

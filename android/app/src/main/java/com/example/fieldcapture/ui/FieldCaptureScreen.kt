@@ -1,11 +1,14 @@
 package com.example.fieldcapture.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.example.fieldcapture.device.MockGlassesManager
+import com.example.fieldcapture.device.CameraSessionManager
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 
@@ -16,13 +19,32 @@ fun FieldCaptureScreen(
 ) {
     val scope = rememberCoroutineScope()
 
+    val cameraManager = remember {
+        CameraSessionManager()
+    }
+
+    DisposableEffect(cameraManager) {
+        onDispose {
+            cameraManager.release()
+        }
+    }
+
+    val sessionStatus by cameraManager.sessionStatus.collectAsState()
+    val streamStatus by cameraManager.streamStatus.collectAsState()
+    val frameCount by cameraManager.frameCount.collectAsState()
+    val cameraError by cameraManager.error.collectAsState()
+
     var deviceId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
+    val sessionInactive =
+        sessionStatus == "IDLE" || sessionStatus == "STOPPED"
+
     Column(
         modifier = modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
@@ -31,10 +53,7 @@ fun FieldCaptureScreen(
             style = MaterialTheme.typography.headlineLarge
         )
 
-        Text(
-            text = "Hands-free field inspections",
-            style = MaterialTheme.typography.bodyMedium
-        )
+        Text("Hands-free field inspections")
 
         HorizontalDivider()
 
@@ -51,7 +70,7 @@ fun FieldCaptureScreen(
                 )
 
                 Text(
-                    text = when {
+                    when {
                         busy -> "Processing..."
                         deviceId != null -> "Paired"
                         else -> "Not paired"
@@ -91,7 +110,9 @@ fun FieldCaptureScreen(
 
                 OutlinedButton(
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = !busy && deviceId != null,
+                    enabled = !busy &&
+                        deviceId != null &&
+                        sessionInactive,
                     onClick = {
                         scope.launch {
                             busy = true
@@ -104,7 +125,7 @@ fun FieldCaptureScreen(
                                 throw e
                             } catch (e: Exception) {
                                 errorMessage =
-                                    e.message ?: "Disconnection failed"
+                                    e.message ?: "Disconnect failed"
                             } finally {
                                 busy = false
                             }
@@ -114,13 +135,62 @@ fun FieldCaptureScreen(
                     Text("Disconnect")
                 }
 
-                if (busy) {
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth()
+                errorMessage?.let {
+                    Text(
+                        text = it,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Camera Session",
+                    style = MaterialTheme.typography.titleLarge
+                )
+
+                Text("Session: $sessionStatus")
+                Text("Stream: $streamStatus")
+                Text("Frames received: $frameCount")
+
+                if (streamStatus == "STREAMING") {
+                    Text(
+                        text = "Camera stream active",
+                        color = MaterialTheme.colorScheme.primary
                     )
                 }
 
-                errorMessage?.let {
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy &&
+                        deviceId != null &&
+                        sessionInactive,
+                    onClick = {
+                        cameraManager.startSession()
+                    }
+                ) {
+                    Text("Start Session")
+                }
+
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !sessionInactive &&
+                        sessionStatus != "STOPPING",
+                    onClick = {
+                        cameraManager.stopSession()
+                    }
+                ) {
+                    Text("Stop Session")
+                }
+
+                cameraError?.let {
                     Text(
                         text = it,
                         color = MaterialTheme.colorScheme.error
