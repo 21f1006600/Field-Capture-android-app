@@ -1,4 +1,3 @@
-
 package com.example.fieldcapture.voice
 
 import android.Manifest
@@ -107,10 +106,13 @@ class SpeechRecognitionManager(context: Context) {
                             SpeechRecognizer.RESULTS_RECOGNITION
                         )
 
-                        val text = matches
-                            ?.firstOrNull()
-                            ?.trim()
-                            .orEmpty()
+                        val candidates = matches.orEmpty()
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+
+                        val text = candidates.firstOrNull {
+                            VoiceCommandParser.parse(it).type != VoiceCommandType.UNKNOWN
+                        } ?: candidates.firstOrNull().orEmpty()
 
                         if (text.isBlank()) {
                             reportError("No speech recognized")
@@ -168,6 +170,10 @@ class SpeechRecognitionManager(context: Context) {
                     RecognizerIntent.EXTRA_MAX_RESULTS,
                     3
                 )
+
+                // Best-effort hints; recognition services may ignore them.
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
             }
 
             _isListening.value = true

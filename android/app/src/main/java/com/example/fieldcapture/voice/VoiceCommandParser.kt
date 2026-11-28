@@ -1,4 +1,3 @@
-
 package com.example.fieldcapture.voice
 
 import java.util.Locale
@@ -86,7 +85,7 @@ object VoiceCommandParser {
 
         // Inspection note command
         val noteMatch = Regex(
-            "^note\\b\\s*[:,-]?\\s*(.*)$",
+            "^(?:add (?:a )?note|take (?:a )?note|record (?:a )?note|note)\\b\\s*[:,-]?\\s*(.*)$",
             RegexOption.IGNORE_CASE
         ).matchEntire(original)
 

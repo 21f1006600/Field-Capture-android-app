@@ -1,7 +1,8 @@
-
 package com.example.fieldcapture.ui
 
 import android.Manifest
+import com.example.fieldcapture.network.FieldCaptureApiClient
+import org.json.JSONObject
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -101,6 +102,59 @@ fun FieldCaptureScreen(
         mutableStateListOf<String>()
     }
 
+    val api = remember { FieldCaptureApiClient() }
+    var backendStatus by remember { mutableStateOf("Checking...") }
+    var healthAttempt by remember { mutableIntStateOf(0) }
+    var photoAttempt by remember { mutableIntStateOf(0) }
+    var photoResult by remember { mutableStateOf<JSONObject?>(null) }
+    var photoError by remember { mutableStateOf<String?>(null) }
+    var photoLoading by remember { mutableStateOf(false) }
+    val noteResults = remember { mutableStateMapOf<Int, JSONObject>() }
+    val noteErrors = remember { mutableStateMapOf<Int, String>() }
+    val notePending = remember { mutableStateMapOf<Int, Boolean>() }
+
+    LaunchedEffect(healthAttempt) {
+        backendStatus = "Checking..."
+        try {
+            backendStatus = if (api.checkHealth().optString("status") == "healthy")
+                "Connected" else "Unexpected backend response"
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { backendStatus = "Unavailable: ${e.message}" }
+    }
+
+    LaunchedEffect(capturedPhoto, qualityResult, captureContext, photoAttempt) {
+        photoResult = null
+        photoError = null
+        photoLoading = false
+        val photo = capturedPhoto ?: return@LaunchedEffect
+        val command = captureContext ?: return@LaunchedEffect
+        if (qualityResult?.accepted != true) return@LaunchedEffect
+        photoLoading = true
+        try {
+            photoResult = when (command.type) {
+                VoiceCommandType.CAPTURE_NAMEPLATE -> api.extractNameplate(photo)
+                VoiceCommandType.CAPTURE_DAMAGE -> api.extractDamage(
+                    photo, requireNotNull(command.room), requireNotNull(command.surface))
+                else -> null
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { photoError = e.message ?: "Extraction failed" }
+        finally { photoLoading = false }
+    }
+
+    fun extractNoteAt(index: Int) {
+        if (notePending[index] == true) return
+        val note = inspectionNotes[index]
+        notePending[index] = true
+        noteErrors.remove(index)
+        scope.launch {
+            try { noteResults[index] = api.extractNote(note) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { noteErrors[index] = e.message ?: "Note extraction failed" }
+            finally { notePending.remove(index) }
+        }
+    }
+
     val sessionInactive =
         sessionStatus == "IDLE" ||
         sessionStatus == "STOPPED"
@@ -109,7 +163,7 @@ fun FieldCaptureScreen(
         streamStatus == "STREAMING" &&
         sessionStatus == "STARTED" &&
         !isCapturing &&
-        !isAnalyzing
+        !isAnalyzing && !photoLoading
 
     fun executeVoiceCommand(text: String) {
 
@@ -128,7 +182,7 @@ fun FieldCaptureScreen(
                     cameraManager.sessionStatus.value == "STARTED" &&
                     cameraManager.streamStatus.value == "STREAMING" &&
                     !cameraManager.isCapturing.value &&
-                    !cameraManager.isAnalyzing.value
+                    !cameraManager.isAnalyzing.value && !photoLoading
 
                 if (!cameraReady) {
 
@@ -160,6 +214,7 @@ fun FieldCaptureScreen(
                 command.note?.let { note ->
 
                     inspectionNotes.add(note)
+                    extractNoteAt(inspectionNotes.lastIndex)
 
                     voiceMessage = "Inspection note added."
                 }
@@ -225,6 +280,16 @@ fun FieldCaptureScreen(
         Text("Hands-free field inspections")
 
         HorizontalDivider()
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("AI Backend", style = MaterialTheme.typography.titleLarge)
+                Text(backendStatus)
+                OutlinedButton(onClick = { healthAttempt++ }, enabled = backendStatus != "Checking...") {
+                    Text("Check Connection")
+                }
+            }
+        }
 
         // Mock glasses connection
 
@@ -374,7 +439,7 @@ fun FieldCaptureScreen(
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !isListening &&
                         !isCapturing &&
-                        !isAnalyzing,
+                        !isAnalyzing && !photoLoading,
                     onClick = {
 
                         microphoneGranted =
@@ -728,6 +793,21 @@ fun FieldCaptureScreen(
                         QualityResultCard(result)
                     }
 
+                    if (photoLoading) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text("Extracting inspection fields with Gemini...")
+                    }
+                    photoResult?.let { ExtractionResultCard(it) }
+                    photoError?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error)
+                        OutlinedButton(onClick = { photoAttempt++ }, enabled = !photoLoading) {
+                            Text("Retry Extraction")
+                        }
+                    }
+                    if (qualityResult?.accepted == true && captureContext == null) {
+                        Text("General photo: use a nameplate or damage voice command for AI extraction.")
+                    }
+
                     if (!isAnalyzing && qualityResult == null) {
 
                         Text(
@@ -757,7 +837,7 @@ fun FieldCaptureScreen(
 
                     OutlinedButton(
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = !isCapturing && !isAnalyzing,
+                        enabled = !isCapturing && !isAnalyzing && !photoLoading,
                         onClick = {
 
                             cameraManager.clearCapturedPhoto()
@@ -806,6 +886,15 @@ fun FieldCaptureScreen(
                         )
 
                         Text(note)
+                        if (notePending[index] == true) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            Text("Structuring note...")
+                        }
+                        noteResults[index]?.let { ExtractionResultCard(it) }
+                        noteErrors[index]?.let {
+                            Text(it, color = MaterialTheme.colorScheme.error)
+                            OutlinedButton(onClick = { extractNoteAt(index) }) { Text("Retry Note") }
+                        }
                     }
                 }
 
@@ -952,4 +1041,40 @@ private fun QualityResultCard(
 
 private fun formatMetric(value: Double): String {
     return String.format(Locale.US, "%.2f", value)
+}
+
+@Composable
+private fun ExtractionResultCard(response: JSONObject) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("AI Extraction", style = MaterialTheme.typography.titleMedium)
+            val type = response.optString("capture_type")
+            Text("Type: $type")
+            val fields = response.optJSONObject(type)
+            if (fields != null) {
+                val keys = fields.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val field = fields.optJSONObject(key) ?: continue
+                    val value = if (field.isNull("value")) "Unknown" else field.optString("value")
+                    val confidence = field.optDouble("confidence", 0.0) * 100
+                    Text(key.replace('_', ' ').replaceFirstChar { it.uppercase() },
+                        style = MaterialTheme.typography.titleSmall)
+                    Text(value)
+                    Text("Model confidence: ${formatMetric(confidence)}%")
+                    if (!field.isNull("evidence")) Text("Evidence: ${field.optString("evidence")}")
+                }
+            }
+            val warnings = response.optJSONArray("warnings")
+            if (warnings != null) {
+                for (i in 0 until warnings.length()) {
+                    Text(warnings.optString(i), color = MaterialTheme.colorScheme.error)
+                }
+            }
+            Text("Model: ${response.optString("model")}")
+            Text("Backend extraction: ${formatMetric(response.optDouble("latency_ms", 0.0))} ms")
+            Text("Confidence is model-reported, not independently calibrated.",
+                style = MaterialTheme.typography.bodySmall)
+        }
+    }
 }
