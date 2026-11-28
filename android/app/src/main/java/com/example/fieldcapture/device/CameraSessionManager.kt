@@ -2,11 +2,13 @@
 package com.example.fieldcapture.device
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Log
 import com.meta.wearable.dat.camera.Camera
 import com.meta.wearable.dat.camera.Stream
 import com.meta.wearable.dat.camera.addCamera
+import com.meta.wearable.dat.camera.types.PhotoData
 import com.meta.wearable.dat.camera.types.StreamConfiguration
 import com.meta.wearable.dat.camera.types.StreamState
 import com.meta.wearable.dat.camera.types.VideoQuality
@@ -35,6 +37,7 @@ class CameraSessionManager {
     private var streamJob: Job? = null
     private var streamErrorJob: Job? = null
     private var frameJob: Job? = null
+    private var captureJob: Job? = null
 
     private val _sessionStatus = MutableStateFlow("IDLE")
     val sessionStatus = _sessionStatus.asStateFlow()
@@ -48,6 +51,12 @@ class CameraSessionManager {
     private val _preview = MutableStateFlow<Bitmap?>(null)
     val preview = _preview.asStateFlow()
 
+    private val _capturedPhoto = MutableStateFlow<Bitmap?>(null)
+    val capturedPhoto = _capturedPhoto.asStateFlow()
+
+    private val _isCapturing = MutableStateFlow(false)
+    val isCapturing = _isCapturing.asStateFlow()
+
     private val _error = MutableStateFlow<String?>(null)
     val error = _error.asStateFlow()
 
@@ -57,6 +66,7 @@ class CameraSessionManager {
         _error.value = null
         _frameCount.value = 0
         _preview.value = null
+        _capturedPhoto.value = null
         _sessionStatus.value = "STARTING"
 
         Wearables.createSession(AutoDeviceSelector())
@@ -154,6 +164,7 @@ class CameraSessionManager {
 
         streamJob = scope.launch {
             activeStream.state.collect { state ->
+
                 _streamStatus.value = state.name
                 Log.i(TAG, "Stream state: $state")
 
@@ -222,23 +233,116 @@ class CameraSessionManager {
         }
     }
 
+    fun capturePhoto() {
+
+        val activeStream = stream ?: return
+
+        if (_streamStatus.value != "STREAMING") return
+        if (_sessionStatus.value == "STOPPING") return
+        if (_isCapturing.value) return
+
+        _isCapturing.value = true
+        _error.value = null
+        _capturedPhoto.value = null
+
+        captureJob = scope.launch {
+
+            try {
+                activeStream.capturePhoto()
+                    .onSuccess { photoData ->
+
+                        val bitmap = withContext(Dispatchers.Default) {
+                            decodePhoto(photoData)
+                        }
+
+                        if (stream === activeStream &&
+                            _sessionStatus.value != "STOPPING"
+                        ) {
+                            if (bitmap != null) {
+
+                                _capturedPhoto.value = bitmap
+
+                                Log.i(
+                                    TAG,
+                                    "Photo captured: " +
+                                        "${bitmap.width}x${bitmap.height}"
+                                )
+
+                            } else {
+                                reportError(
+                                    "Failed to decode captured photo"
+                                )
+                            }
+                        }
+                    }
+                    .onFailure { error, _ ->
+                        reportError(error.description)
+                    }
+
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                reportError(e.message ?: "Photo capture failed")
+            } finally {
+                _isCapturing.value = false
+            }
+        }
+    }
+
+    private fun decodePhoto(photoData: PhotoData): Bitmap? {
+
+        return when (photoData) {
+
+            is PhotoData.Bitmap -> {
+                photoData.bitmap
+            }
+
+            is PhotoData.HEIC -> {
+
+                val buffer = photoData.data.duplicate()
+                buffer.rewind()
+
+                val bytes = ByteArray(buffer.remaining())
+                buffer.get(bytes)
+
+                BitmapFactory.decodeByteArray(
+                    bytes,
+                    0,
+                    bytes.size
+                )
+            }
+
+            else -> null
+        }
+    }
+
+    fun clearCapturedPhoto() {
+        _capturedPhoto.value = null
+    }
+
     fun stopSession() {
+
         val current = session ?: return
 
         if (_sessionStatus.value == "STOPPING") return
 
         _sessionStatus.value = "STOPPING"
+
+        captureJob?.cancel()
+
         current.stop()
     }
 
     private fun cleanup() {
 
+        captureJob?.cancel()
         frameJob?.cancel()
         streamJob?.cancel()
         streamErrorJob?.cancel()
         sessionErrorJob?.cancel()
         sessionJob?.cancel()
 
+        captureJob = null
         frameJob = null
         streamJob = null
         streamErrorJob = null
@@ -252,6 +356,7 @@ class CameraSessionManager {
         _sessionStatus.value = "STOPPED"
         _streamStatus.value = "STOPPED"
         _preview.value = null
+        _isCapturing.value = false
 
         Log.i(TAG, "Session resources released")
     }
@@ -264,6 +369,7 @@ class CameraSessionManager {
     fun release() {
         session?.stop()
         cleanup()
+        _capturedPhoto.value = null
         scope.cancel()
     }
 

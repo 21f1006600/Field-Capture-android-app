@@ -1,19 +1,20 @@
+
 package com.example.fieldcapture.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import com.example.fieldcapture.device.MockGlassesManager
 import com.example.fieldcapture.device.CameraSessionManager
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
-import androidx.compose.foundation.Image
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 
 @Composable
 fun FieldCaptureScreen(
@@ -35,8 +36,10 @@ fun FieldCaptureScreen(
     val sessionStatus by cameraManager.sessionStatus.collectAsState()
     val streamStatus by cameraManager.streamStatus.collectAsState()
     val frameCount by cameraManager.frameCount.collectAsState()
-    val preview by cameraManager.preview.collectAsState()
     val cameraError by cameraManager.error.collectAsState()
+    val preview by cameraManager.preview.collectAsState()
+    val capturedPhoto by cameraManager.capturedPhoto.collectAsState()
+    val isCapturing by cameraManager.isCapturing.collectAsState()
 
     var deviceId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -44,6 +47,11 @@ fun FieldCaptureScreen(
 
     val sessionInactive =
         sessionStatus == "IDLE" || sessionStatus == "STOPPED"
+
+    val canCapture =
+        streamStatus == "STREAMING" &&
+        sessionStatus == "STARTED" &&
+        !isCapturing
 
     Column(
         modifier = modifier
@@ -163,24 +171,25 @@ fun FieldCaptureScreen(
                 Text("Session: $sessionStatus")
                 Text("Stream: $streamStatus")
                 Text("Frames received: $frameCount")
-                preview?.let { bitmap ->
-    Image(
-        bitmap = bitmap.asImageBitmap(),
-        contentDescription = "Live camera preview",
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(
-                bitmap.width.toFloat() /
-                    bitmap.height.toFloat()
-            ),
-        contentScale = ContentScale.Fit
-    )
-}
 
                 if (streamStatus == "STREAMING") {
                     Text(
                         text = "Camera stream active",
                         color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                preview?.let { bitmap ->
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = "Live camera preview",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(
+                                bitmap.width.toFloat() /
+                                    bitmap.height.toFloat()
+                            ),
+                        contentScale = ContentScale.Fit
                     )
                 }
 
@@ -207,11 +216,92 @@ fun FieldCaptureScreen(
                     Text("Stop Session")
                 }
 
+                HorizontalDivider()
+
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = canCapture,
+                    onClick = {
+                        cameraManager.capturePhoto()
+                    }
+                ) {
+                    Text(
+                        if (isCapturing)
+                            "Capturing..."
+                        else
+                            "Capture Photo"
+                    )
+                }
+
+                if (isCapturing) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
                 cameraError?.let {
                     Text(
                         text = it,
                         color = MaterialTheme.colorScheme.error
                     )
+                }
+            }
+        }
+
+        capturedPhoto?.let { bitmap ->
+
+            Card(
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "Captured Photo",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = "Captured inspection photo",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(
+                                bitmap.width.toFloat() /
+                                    bitmap.height.toFloat()
+                            ),
+                        contentScale = ContentScale.Fit
+                    )
+
+                    Text(
+                        text = "Resolution: ${bitmap.width} x ${bitmap.height}"
+                    )
+
+                    Text(
+                        text = "Photo captured successfully",
+                        color = MaterialTheme.colorScheme.primary
+                    )
+
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = canCapture,
+                        onClick = {
+                            cameraManager.capturePhoto()
+                        }
+                    ) {
+                        Text("Retake Photo")
+                    }
+
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isCapturing,
+                        onClick = {
+                            cameraManager.clearCapturedPhoto()
+                        }
+                    ) {
+                        Text("Discard Photo")
+                    }
                 }
             }
         }
