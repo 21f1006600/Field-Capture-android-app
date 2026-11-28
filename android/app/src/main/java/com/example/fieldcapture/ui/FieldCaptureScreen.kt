@@ -1,6 +1,9 @@
 
 package com.example.fieldcapture.ui
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -10,10 +13,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.example.fieldcapture.device.MockGlassesManager
 import com.example.fieldcapture.device.CameraSessionManager
 import com.example.fieldcapture.quality.ImageQualityResult
+import com.example.fieldcapture.voice.SpeechRecognitionManager
+import com.example.fieldcapture.voice.VoiceCommand
+import com.example.fieldcapture.voice.VoiceCommandParser
+import com.example.fieldcapture.voice.VoiceCommandType
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import java.util.Locale
@@ -23,14 +31,21 @@ fun FieldCaptureScreen(
     manager: MockGlassesManager,
     modifier: Modifier = Modifier
 ) {
+
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     val cameraManager = remember {
         CameraSessionManager()
     }
 
-    DisposableEffect(cameraManager) {
+    val speechManager = remember(context) {
+        SpeechRecognitionManager(context)
+    }
+
+    DisposableEffect(cameraManager, speechManager) {
         onDispose {
+            speechManager.release()
             cameraManager.release()
         }
     }
@@ -45,6 +60,11 @@ fun FieldCaptureScreen(
     val qualityResult by cameraManager.qualityResult.collectAsState()
     val isAnalyzing by cameraManager.isAnalyzing.collectAsState()
 
+    val isListening by speechManager.isListening.collectAsState()
+    val recognizedText by speechManager.recognizedText.collectAsState()
+    val partialText by speechManager.partialText.collectAsState()
+    val speechError by speechManager.error.collectAsState()
+
     var deviceId by remember {
         mutableStateOf<String?>(null)
     }
@@ -57,6 +77,30 @@ fun FieldCaptureScreen(
         mutableStateOf<String?>(null)
     }
 
+    var microphoneGranted by remember {
+        mutableStateOf(speechManager.hasPermission())
+    }
+
+    var voiceMessage by remember {
+        mutableStateOf<String?>(null)
+    }
+
+    var voiceCommandError by remember {
+        mutableStateOf<String?>(null)
+    }
+
+    var lastCommand by remember {
+        mutableStateOf<VoiceCommand?>(null)
+    }
+
+    var captureContext by remember {
+        mutableStateOf<VoiceCommand?>(null)
+    }
+
+    val inspectionNotes = remember {
+        mutableStateListOf<String>()
+    }
+
     val sessionInactive =
         sessionStatus == "IDLE" ||
         sessionStatus == "STOPPED"
@@ -66,6 +110,104 @@ fun FieldCaptureScreen(
         sessionStatus == "STARTED" &&
         !isCapturing &&
         !isAnalyzing
+
+    fun executeVoiceCommand(text: String) {
+
+        val command = VoiceCommandParser.parse(text)
+
+        lastCommand = command
+        voiceMessage = null
+        voiceCommandError = null
+
+        when (command.type) {
+
+            VoiceCommandType.CAPTURE_NAMEPLATE,
+            VoiceCommandType.CAPTURE_DAMAGE -> {
+
+                val cameraReady =
+                    cameraManager.sessionStatus.value == "STARTED" &&
+                    cameraManager.streamStatus.value == "STREAMING" &&
+                    !cameraManager.isCapturing.value &&
+                    !cameraManager.isAnalyzing.value
+
+                if (!cameraReady) {
+
+                    voiceCommandError =
+                        "Camera is not ready. Start the session " +
+                            "or wait for the current capture to finish."
+
+                    return
+                }
+
+                captureContext = command
+
+                voiceMessage =
+                    if (
+                        command.type ==
+                        VoiceCommandType.CAPTURE_NAMEPLATE
+                    ) {
+                        "Nameplate capture requested."
+                    } else {
+                        "Damage capture requested: " +
+                            "${command.room}, ${command.surface}"
+                    }
+
+                cameraManager.capturePhoto()
+            }
+
+            VoiceCommandType.ADD_NOTE -> {
+
+                command.note?.let { note ->
+
+                    inspectionNotes.add(note)
+
+                    voiceMessage = "Inspection note added."
+                }
+            }
+
+            VoiceCommandType.UNKNOWN -> {
+
+                voiceCommandError =
+                    command.error ?: "Unknown voice command"
+            }
+        }
+    }
+
+    val currentCommandHandler by rememberUpdatedState(
+        newValue = { text: String ->
+            executeVoiceCommand(text)
+        }
+    )
+
+    fun startVoiceRecognition() {
+
+        voiceMessage = null
+        voiceCommandError = null
+        lastCommand = null
+
+        speechManager.startListening { text ->
+            currentCommandHandler(text)
+        }
+    }
+
+    val permissionLauncher =
+        rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.RequestPermission()
+        ) { granted ->
+
+            microphoneGranted = granted
+
+            if (granted) {
+
+                startVoiceRecognition()
+
+            } else {
+
+                voiceCommandError =
+                    "Microphone permission denied. " +
+                        "Enable it in Android application settings."
+            }
+        }
 
     Column(
         modifier = modifier
@@ -84,9 +226,12 @@ fun FieldCaptureScreen(
 
         HorizontalDivider()
 
+        // Mock glasses connection
+
         Card(
             modifier = Modifier.fillMaxWidth()
         ) {
+
             Column(
                 modifier = Modifier.padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -106,6 +251,7 @@ fun FieldCaptureScreen(
                 )
 
                 deviceId?.let {
+
                     Text(
                         text = "Device ID: $it",
                         style = MaterialTheme.typography.bodySmall
@@ -116,6 +262,7 @@ fun FieldCaptureScreen(
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !busy && deviceId == null,
                     onClick = {
+
                         scope.launch {
 
                             busy = true
@@ -126,6 +273,7 @@ fun FieldCaptureScreen(
                                 deviceId = manager.connect()
 
                             } catch (e: CancellationException) {
+
                                 throw e
 
                             } catch (e: Exception) {
@@ -134,6 +282,7 @@ fun FieldCaptureScreen(
                                     e.message ?: "Pairing failed"
 
                             } finally {
+
                                 busy = false
                             }
                         }
@@ -148,6 +297,7 @@ fun FieldCaptureScreen(
                         deviceId != null &&
                         sessionInactive,
                     onClick = {
+
                         scope.launch {
 
                             busy = true
@@ -159,6 +309,7 @@ fun FieldCaptureScreen(
                                 deviceId = null
 
                             } catch (e: CancellationException) {
+
                                 throw e
 
                             } catch (e: Exception) {
@@ -167,6 +318,7 @@ fun FieldCaptureScreen(
                                     e.message ?: "Disconnect failed"
 
                             } finally {
+
                                 busy = false
                             }
                         }
@@ -176,6 +328,7 @@ fun FieldCaptureScreen(
                 }
 
                 errorMessage?.let {
+
                     Text(
                         text = it,
                         color = MaterialTheme.colorScheme.error
@@ -184,9 +337,205 @@ fun FieldCaptureScreen(
             }
         }
 
+        // Voice command controls
+
         Card(
             modifier = Modifier.fillMaxWidth()
         ) {
+
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+
+                Text(
+                    text = "Voice Commands",
+                    style = MaterialTheme.typography.titleLarge
+                )
+
+                Text(
+                    if (microphoneGranted) {
+                        "Microphone permission granted"
+                    } else {
+                        "Microphone permission required"
+                    }
+                )
+
+                Text(
+                    if (speechManager.isAvailable()) {
+                        "Speech recognition available"
+                    } else {
+                        "Speech recognition unavailable"
+                    },
+                    style = MaterialTheme.typography.bodySmall
+                )
+
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isListening &&
+                        !isCapturing &&
+                        !isAnalyzing,
+                    onClick = {
+
+                        microphoneGranted =
+                            speechManager.hasPermission()
+
+                        if (microphoneGranted) {
+
+                            startVoiceRecognition()
+
+                        } else {
+
+                            permissionLauncher.launch(
+                                Manifest.permission.RECORD_AUDIO
+                            )
+                        }
+                    }
+                ) {
+
+                    Text(
+                        if (isListening) {
+                            "Listening..."
+                        } else {
+                            "Start Listening"
+                        }
+                    )
+                }
+
+                if (isListening) {
+
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Text("Speak your inspection command")
+
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            speechManager.stopListening()
+                        }
+                    ) {
+                        Text("Finish Speaking")
+                    }
+
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            speechManager.cancelListening()
+                        }
+                    ) {
+                        Text("Cancel Listening")
+                    }
+                }
+
+                if (partialText.isNotBlank()) {
+
+                    Text(
+                        text = "Listening: $partialText",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+
+                if (recognizedText.isNotBlank()) {
+
+                    HorizontalDivider()
+
+                    Text(
+                        text = "Recognized Speech",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+
+                    Text(recognizedText)
+                }
+
+                lastCommand?.let { command ->
+
+                    HorizontalDivider()
+
+                    Text(
+                        text = "Detected Command",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+
+                    Text(
+                        when (command.type) {
+
+                            VoiceCommandType.CAPTURE_NAMEPLATE ->
+                                "Intent: Capture nameplate"
+
+                            VoiceCommandType.CAPTURE_DAMAGE ->
+                                "Intent: Capture damage"
+
+                            VoiceCommandType.ADD_NOTE ->
+                                "Intent: Add inspection note"
+
+                            VoiceCommandType.UNKNOWN ->
+                                "Intent: Unknown command"
+                        }
+                    )
+
+                    command.room?.let {
+                        Text("Room: $it")
+                    }
+
+                    command.surface?.let {
+                        Text("Surface: $it")
+                    }
+
+                    command.note?.let {
+                        Text("Note: $it")
+                    }
+                }
+
+                voiceMessage?.let {
+
+                    Text(
+                        text = it,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                voiceCommandError?.let {
+
+                    Text(
+                        text = it,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                speechError?.let {
+
+                    Text(
+                        text = it,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                HorizontalDivider()
+
+                Text(
+                    text = "Supported Commands",
+                    style = MaterialTheme.typography.titleMedium
+                )
+
+                Text("Capture nameplate")
+                Text("Capture damage kitchen wall")
+                Text("Note water leakage near window")
+
+                Text(
+                    text = "Audio source: Phone microphone",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+
+        // Camera session controls
+
+        Card(
+            modifier = Modifier.fillMaxWidth()
+        ) {
+
             Column(
                 modifier = Modifier.padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -202,6 +551,7 @@ fun FieldCaptureScreen(
                 Text("Frames received: $frameCount")
 
                 if (streamStatus == "STREAMING") {
+
                     Text(
                         text = "Camera stream active",
                         color = MaterialTheme.colorScheme.primary
@@ -229,6 +579,8 @@ fun FieldCaptureScreen(
                         deviceId != null &&
                         sessionInactive,
                     onClick = {
+
+                        captureContext = null
                         cameraManager.startSession()
                     }
                 ) {
@@ -240,6 +592,8 @@ fun FieldCaptureScreen(
                     enabled = !sessionInactive &&
                         sessionStatus != "STOPPING",
                     onClick = {
+
+                        speechManager.cancelListening()
                         cameraManager.stopSession()
                     }
                 ) {
@@ -250,11 +604,14 @@ fun FieldCaptureScreen(
 
                 Button(
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = canCapture,
+                    enabled = canCapture && !isListening,
                     onClick = {
+
+                        captureContext = null
                         cameraManager.capturePhoto()
                     }
                 ) {
+
                     Text(
                         when {
                             isCapturing -> "Capturing..."
@@ -289,11 +646,14 @@ fun FieldCaptureScreen(
             }
         }
 
+        // Captured photo and inspection metadata
+
         capturedPhoto?.let { bitmap ->
 
             Card(
                 modifier = Modifier.fillMaxWidth()
             ) {
+
                 Column(
                     modifier = Modifier.padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -320,6 +680,40 @@ fun FieldCaptureScreen(
                         "Resolution: ${bitmap.width} x ${bitmap.height}"
                     )
 
+                    captureContext?.let { command ->
+
+                        HorizontalDivider()
+
+                        Text(
+                            text = "Inspection Context",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+
+                        Text(
+                            when (command.type) {
+
+                                VoiceCommandType.CAPTURE_NAMEPLATE ->
+                                    "Capture type: Nameplate"
+
+                                VoiceCommandType.CAPTURE_DAMAGE ->
+                                    "Capture type: Damage"
+
+                                else ->
+                                    "Capture type: General"
+                            }
+                        )
+
+                        command.room?.let {
+                            Text("Room: $it")
+                        }
+
+                        command.surface?.let {
+                            Text("Surface: $it")
+                        }
+
+                        Text("Capture source: Voice command")
+                    }
+
                     if (isAnalyzing) {
 
                         LinearProgressIndicator(
@@ -330,10 +724,12 @@ fun FieldCaptureScreen(
                     }
 
                     qualityResult?.let { result ->
+
                         QualityResultCard(result)
                     }
 
                     if (!isAnalyzing && qualityResult == null) {
+
                         Text(
                             text = "Quality assessment unavailable.",
                             color = MaterialTheme.colorScheme.error
@@ -342,11 +738,14 @@ fun FieldCaptureScreen(
 
                     Button(
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = canCapture,
+                        enabled = canCapture && !isListening,
                         onClick = {
+
+                            // Preserve existing inspection context
                             cameraManager.capturePhoto()
                         }
                     ) {
+
                         Text(
                             if (qualityResult?.accepted == false) {
                                 "Retake Recommended"
@@ -360,12 +759,60 @@ fun FieldCaptureScreen(
                         modifier = Modifier.fillMaxWidth(),
                         enabled = !isCapturing && !isAnalyzing,
                         onClick = {
+
                             cameraManager.clearCapturedPhoto()
+                            captureContext = null
                         }
                     ) {
                         Text("Discard Photo")
                     }
                 }
+            }
+        }
+
+        // Inspection notes
+
+        Card(
+            modifier = Modifier.fillMaxWidth()
+        ) {
+
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+
+                Text(
+                    text = "Inspection Notes",
+                    style = MaterialTheme.typography.titleLarge
+                )
+
+                Text("Total notes: ${inspectionNotes.size}")
+
+                if (inspectionNotes.isEmpty()) {
+
+                    Text(
+                        "No inspection notes recorded yet."
+                    )
+
+                } else {
+
+                    inspectionNotes.forEachIndexed { index, note ->
+
+                        HorizontalDivider()
+
+                        Text(
+                            text = "Note ${index + 1}",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+
+                        Text(note)
+                    }
+                }
+
+                Text(
+                    text = "Notes are temporarily stored in memory.",
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
         }
 
@@ -490,6 +937,7 @@ private fun QualityResultCard(
                 )
 
                 result.recommendations.forEach { recommendation ->
+
                     Text("- $recommendation")
                 }
             }

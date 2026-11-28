@@ -6,11 +6,26 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Required if the phone camera is used as a MockDevice feed. -->
+    <!-- Phone camera for MockDevice feed -->
     <uses-permission android:name="android.permission.CAMERA" />
+
+    <!-- Phone microphone for voice commands -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />
+
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
+
+    <!-- Speech recognition service visibility -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 
     <application
         android:name=".FieldCaptureApplication"
@@ -22,9 +37,11 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.FieldCapture">
+
         <meta-data
             android:name="com.meta.wearable.mwdat.APPLICATION_ID"
             android:value="${mwdat_application_id}" />
+
         <meta-data
             android:name="com.meta.wearable.mwdat.CLIENT_TOKEN"
             android:value="${mwdat_client_token}" />
@@ -36,11 +53,13 @@
             android:launchMode="singleTop"
             android:theme="@style/Theme.FieldCapture"
             android:windowSoftInputMode="adjustResize">
+
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
 
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
 
@@ -49,7 +68,9 @@
 
                 <data android:scheme="fieldcapture" />
             </intent-filter>
+
         </activity>
+
     </application>
 
 </manifest>
