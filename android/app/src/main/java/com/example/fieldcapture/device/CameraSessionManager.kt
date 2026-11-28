@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Log
+import com.example.fieldcapture.quality.ImageQualityAnalyzer
+import com.example.fieldcapture.quality.ImageQualityResult
 import com.meta.wearable.dat.camera.Camera
 import com.meta.wearable.dat.camera.Stream
 import com.meta.wearable.dat.camera.addCamera
@@ -57,16 +59,26 @@ class CameraSessionManager {
     private val _isCapturing = MutableStateFlow(false)
     val isCapturing = _isCapturing.asStateFlow()
 
+    private val _qualityResult =
+        MutableStateFlow<ImageQualityResult?>(null)
+
+    val qualityResult = _qualityResult.asStateFlow()
+
+    private val _isAnalyzing = MutableStateFlow(false)
+    val isAnalyzing = _isAnalyzing.asStateFlow()
+
     private val _error = MutableStateFlow<String?>(null)
     val error = _error.asStateFlow()
 
     fun startSession() {
+
         if (session != null) return
 
         _error.value = null
         _frameCount.value = 0
         _preview.value = null
         _capturedPhoto.value = null
+        _qualityResult.value = null
         _sessionStatus.value = "STARTING"
 
         Wearables.createSession(AutoDeviceSelector())
@@ -87,6 +99,7 @@ class CameraSessionManager {
                         Log.i(TAG, "Session state: $state")
 
                         when (state) {
+
                             DeviceSessionState.STARTED -> {
                                 if (camera == null) {
                                     startCamera()
@@ -111,6 +124,7 @@ class CameraSessionManager {
     }
 
     private suspend fun startCamera() {
+
         val current = session ?: return
 
         Wearables.checkPermissionStatus(Permission.CAMERA)
@@ -195,9 +209,11 @@ class CameraSessionManager {
                 if (!frame.isCompressed &&
                     now - lastPreviewTime >= 200L
                 ) {
+
                     lastPreviewTime = now
 
                     try {
+
                         val bitmap =
                             FrameConverter.toGrayscaleBitmap(
                                 frame.buffer,
@@ -206,6 +222,7 @@ class CameraSessionManager {
                             )
 
                         withContext(Dispatchers.Main.immediate) {
+
                             if (stream === activeStream &&
                                 _sessionStatus.value != "STOPPING"
                             ) {
@@ -215,12 +232,14 @@ class CameraSessionManager {
 
                     } catch (e: CancellationException) {
                         throw e
+
                     } catch (e: Exception) {
                         Log.e(TAG, "Preview conversion failed", e)
                     }
                 }
 
                 if (count == 1L || count % 30L == 0L) {
+
                     Log.i(
                         TAG,
                         "Frame $count: " +
@@ -238,16 +257,19 @@ class CameraSessionManager {
         val activeStream = stream ?: return
 
         if (_streamStatus.value != "STREAMING") return
-        if (_sessionStatus.value == "STOPPING") return
+        if (_sessionStatus.value != "STARTED") return
         if (_isCapturing.value) return
+        if (_isAnalyzing.value) return
 
         _isCapturing.value = true
         _error.value = null
         _capturedPhoto.value = null
+        _qualityResult.value = null
 
         captureJob = scope.launch {
 
             try {
+
                 activeStream.capturePhoto()
                     .onSuccess { photoData ->
 
@@ -255,24 +277,61 @@ class CameraSessionManager {
                             decodePhoto(photoData)
                         }
 
-                        if (stream === activeStream &&
-                            _sessionStatus.value != "STOPPING"
+                        if (stream !== activeStream ||
+                            _sessionStatus.value != "STARTED"
                         ) {
-                            if (bitmap != null) {
+                            return@onSuccess
+                        }
 
-                                _capturedPhoto.value = bitmap
+                        if (bitmap == null) {
 
-                                Log.i(
-                                    TAG,
-                                    "Photo captured: " +
-                                        "${bitmap.width}x${bitmap.height}"
-                                )
+                            reportError(
+                                "Failed to decode captured photo"
+                            )
 
-                            } else {
-                                reportError(
-                                    "Failed to decode captured photo"
-                                )
-                            }
+                            return@onSuccess
+                        }
+
+                        _capturedPhoto.value = bitmap
+
+                        Log.i(
+                            TAG,
+                            "Photo captured: " +
+                                "${bitmap.width}x${bitmap.height}"
+                        )
+
+                        _isAnalyzing.value = true
+                        _isCapturing.value = false
+
+                        val analysisStart =
+                            SystemClock.elapsedRealtime()
+
+                        val result = withContext(Dispatchers.Default) {
+                            ImageQualityAnalyzer.analyze(bitmap)
+                        }
+
+                        val analysisTime =
+                            SystemClock.elapsedRealtime() -
+                                analysisStart
+
+                        if (stream === activeStream &&
+                            _sessionStatus.value == "STARTED"
+                        ) {
+
+                            _qualityResult.value = result
+
+                            Log.i(
+                                TAG,
+                                "Quality analysis: " +
+                                    "accepted=${result.accepted}, " +
+                                    "brightness=${result.brightness}, " +
+                                    "blurScore=${result.blurScore}, " +
+                                    "edgeDensity=${result.edgeDensity}, " +
+                                    "centerEdgeDensity=" +
+                                    "${result.centerEdgeDensity}, " +
+                                    "issues=${result.issues}, " +
+                                    "latency=${analysisTime}ms"
+                            )
                         }
                     }
                     .onFailure { error, _ ->
@@ -281,10 +340,17 @@ class CameraSessionManager {
 
             } catch (e: CancellationException) {
                 throw e
+
             } catch (e: Exception) {
-                reportError(e.message ?: "Photo capture failed")
+
+                reportError(
+                    e.message ?: "Capture or quality analysis failed"
+                )
+
             } finally {
+
                 _isCapturing.value = false
+                _isAnalyzing.value = false
             }
         }
     }
@@ -311,13 +377,15 @@ class CameraSessionManager {
                     bytes.size
                 )
             }
-
-            else -> null
         }
     }
 
     fun clearCapturedPhoto() {
+
+        if (_isCapturing.value || _isAnalyzing.value) return
+
         _capturedPhoto.value = null
+        _qualityResult.value = null
     }
 
     fun stopSession() {
@@ -357,19 +425,25 @@ class CameraSessionManager {
         _streamStatus.value = "STOPPED"
         _preview.value = null
         _isCapturing.value = false
+        _isAnalyzing.value = false
 
         Log.i(TAG, "Session resources released")
     }
 
     private fun reportError(message: String) {
+
         _error.value = message
         Log.e(TAG, message)
     }
 
     fun release() {
+
         session?.stop()
         cleanup()
+
         _capturedPhoto.value = null
+        _qualityResult.value = null
+
         scope.cancel()
     }
 
