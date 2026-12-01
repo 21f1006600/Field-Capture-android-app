@@ -8,6 +8,9 @@ AI-powered field inspection application built using Meta Wearables Device Access
 
 ## Overview
 
+Demo Video:
+https://drive.google.com/file/d/1BK20udtXd9mwKiZXxtWl_14XEtGaKKCn/view?usp=drivesdk
+
 
 
 FieldCapture is a prototype designed to simplify property inspections through wearable camera integration, voice-controlled image capture, automated visual quality assessment and structured AI-powered information extraction.
@@ -124,22 +127,13 @@ The diagram represents the implemented component architecture. Offline recovery 
 
 ## Repository Structure
 
-
-
 ```text
-
 fieldcapture/
-
-â”œâ”€â”€ android/
-
-â”œâ”€â”€ backend/
-
-â”œâ”€â”€ docs/
-
-â”œâ”€â”€ examples/
-
-â””â”€â”€ README.md
-
+├── android/
+├── backend/
+├── docs/
+├── examples/
+└── README.md
 ```
 
 
