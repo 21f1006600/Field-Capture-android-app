@@ -1,4 +1,4 @@
-package com.example.fieldcapture.network
+﻿package com.example.fieldcapture.network
 
 import android.graphics.Bitmap
 import kotlinx.coroutines.Dispatchers
@@ -11,7 +11,7 @@ import java.net.URL
 import java.util.UUID
 
 class FieldCaptureApiClient(
-    private val baseUrl: String = "http://192.168.1.35:8765"
+    private val baseUrl: String = "http://192.168.1.52:8765"
 ) {
 
     suspend fun checkHealth(): JSONObject =

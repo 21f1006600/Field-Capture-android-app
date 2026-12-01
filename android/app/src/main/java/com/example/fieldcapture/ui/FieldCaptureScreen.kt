@@ -1,6 +1,11 @@
 package com.example.fieldcapture.ui
 
 import android.Manifest
+import com.example.fieldcapture.storage.*
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import com.example.fieldcapture.network.FieldCaptureApiClient
 import org.json.JSONObject
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -98,60 +103,125 @@ fun FieldCaptureScreen(
         mutableStateOf<VoiceCommand?>(null)
     }
 
-    val inspectionNotes = remember {
-        mutableStateListOf<String>()
-    }
-
     val api = remember { FieldCaptureApiClient() }
+    val repository = remember(context) { InspectionRepository(context) }
+    val processor = remember(repository, api) { OfflineUploadProcessor(repository, api) }
+    var jobs by remember { mutableStateOf<List<InspectionJob>>(emptyList()) }
+    var selectedId by remember { mutableStateOf<String?>(null) }
+    var records by remember { mutableStateOf<List<InspectionRecord>>(emptyList()) }
+    var propertyName by remember { mutableStateOf("") }
+    var storageError by remember { mutableStateOf<String?>(null) }
+    var initialized by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var uploading by remember { mutableStateOf(false) }
     var backendStatus by remember { mutableStateOf("Checking...") }
     var healthAttempt by remember { mutableIntStateOf(0) }
     var photoAttempt by remember { mutableIntStateOf(0) }
-    var photoResult by remember { mutableStateOf<JSONObject?>(null) }
+    var savedPhoto by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var savedRecordId by remember { mutableStateOf<String?>(null) }
     var photoError by remember { mutableStateOf<String?>(null) }
-    var photoLoading by remember { mutableStateOf(false) }
-    val noteResults = remember { mutableStateMapOf<Int, JSONObject>() }
-    val noteErrors = remember { mutableStateMapOf<Int, String>() }
-    val notePending = remember { mutableStateMapOf<Int, Boolean>() }
+    val photoLoading = saving
+    val photoResult = records.firstOrNull { it.recordId == savedRecordId }
+        ?.extractionJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    suspend fun refreshRecords() {
+        val id = selectedId
+        val loaded = if (id == null) emptyList() else repository.getRecords(id)
+        if (selectedId == id) records = loaded
+    }
+
+    suspend fun uploadPending() {
+        if (!initialized || uploading) return
+        uploading = true
+        try {
+            processor.processPendingUploads()
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { storageError = e.message ?: "Upload queue failed" }
+        finally { uploading = false }
+        refreshRecords()
+    }
+
+    LaunchedEffect(repository) {
+        try {
+            processor.recoverInterruptedUploads()
+            jobs = repository.getJobs()
+            selectedId = jobs.firstOrNull { it.status == "ACTIVE" }?.jobId
+            refreshRecords()
+            initialized = true
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { storageError = e.message ?: "Storage initialization failed" }
+    }
+
+    LaunchedEffect(initialized) {
+        if (!initialized) return@LaunchedEffect
+        while (true) {
+            try { uploadPending() }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { storageError = e.message ?: "Queue refresh failed" }
+            delay(30000)
+        }
+    }
 
     LaunchedEffect(healthAttempt) {
         backendStatus = "Checking..."
         try {
             backendStatus = if (api.checkHealth().optString("status") == "healthy")
                 "Connected" else "Unexpected backend response"
+            if (backendStatus == "Connected") uploadPending()
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { backendStatus = "Unavailable: ${e.message}" }
     }
 
-    LaunchedEffect(capturedPhoto, qualityResult, captureContext, photoAttempt) {
-        photoResult = null
-        photoError = null
-        photoLoading = false
+    LaunchedEffect(capturedPhoto, qualityResult, photoAttempt) {
         val photo = capturedPhoto ?: return@LaunchedEffect
         val command = captureContext ?: return@LaunchedEffect
-        if (qualityResult?.accepted != true) return@LaunchedEffect
-        photoLoading = true
+        val quality = qualityResult ?: return@LaunchedEffect
+        if (!quality.accepted || savedPhoto === photo) return@LaunchedEffect
+        val jobId = selectedId ?: return@LaunchedEffect
+        val type = when (command.type) {
+            VoiceCommandType.CAPTURE_NAMEPLATE -> "nameplate"
+            VoiceCommandType.CAPTURE_DAMAGE -> "damage"
+            else -> return@LaunchedEffect
+        }
+        saving = true
+        photoError = null
         try {
-            photoResult = when (command.type) {
-                VoiceCommandType.CAPTURE_NAMEPLATE -> api.extractNameplate(photo)
-                VoiceCommandType.CAPTURE_DAMAGE -> api.extractDamage(
-                    photo, requireNotNull(command.room), requireNotNull(command.surface))
-                else -> null
-            }
+            val metrics = JSONObject()
+                .put("accepted", quality.accepted)
+                .put("brightness", quality.brightness)
+                .put("blur_score", quality.blurScore)
+                .put("edge_density", quality.edgeDensity)
+                .put("center_edge_density", quality.centerEdgeDensity)
+                .put("issues", JSONArray(quality.issues))
+                .put("recommendations", JSONArray(quality.recommendations))
+            savedRecordId = repository.saveCapture(jobId, type, photo,
+                command.room, command.surface, command.rawText, metrics)
+            savedPhoto = photo
+            refreshRecords()
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { photoError = e.message ?: "Extraction failed" }
-        finally { photoLoading = false }
+        catch (e: Exception) { photoError = e.message ?: "Local save failed" }
+        finally { saving = false }
+        if (savedPhoto === photo) scope.launch { uploadPending() }
     }
 
-    fun extractNoteAt(index: Int) {
-        if (notePending[index] == true) return
-        val note = inspectionNotes[index]
-        notePending[index] = true
-        noteErrors.remove(index)
-        scope.launch {
-            try { noteResults[index] = api.extractNote(note) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { noteErrors[index] = e.message ?: "Note extraction failed" }
-            finally { notePending.remove(index) }
+    var exportJobId by remember { mutableStateOf<String?>(null) }
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            val id = exportJobId
+            scope.launch {
+                try {
+                    val job = repository.getJobs().first { it.jobId == id }
+                    val json = JobExporter.exportAsString(job, repository.getRecords(job.jobId))
+                    withContext(Dispatchers.IO) {
+                        requireNotNull(context.contentResolver.openOutputStream(uri, "wt"))
+                            .use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                    }
+                    voiceMessage = "Job JSON exported"
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { storageError = e.message ?: "Export failed" }
+            }
         }
     }
 
@@ -163,7 +233,7 @@ fun FieldCaptureScreen(
         streamStatus == "STREAMING" &&
         sessionStatus == "STARTED" &&
         !isCapturing &&
-        !isAnalyzing && !photoLoading
+        !isAnalyzing && !photoLoading && selectedId != null && initialized
 
     fun executeVoiceCommand(text: String) {
 
@@ -173,6 +243,10 @@ fun FieldCaptureScreen(
         voiceMessage = null
         voiceCommandError = null
 
+        if (!initialized || selectedId == null || saving) {
+            voiceCommandError = "Create or select an inspection job first, and wait for local saves."
+            return
+        }
         when (command.type) {
 
             VoiceCommandType.CAPTURE_NAMEPLATE,
@@ -193,6 +267,8 @@ fun FieldCaptureScreen(
                     return
                 }
 
+                savedRecordId = null
+                photoError = null
                 captureContext = command
 
                 voiceMessage =
@@ -213,10 +289,18 @@ fun FieldCaptureScreen(
 
                 command.note?.let { note ->
 
-                    inspectionNotes.add(note)
-                    extractNoteAt(inspectionNotes.lastIndex)
-
-                    voiceMessage = "Inspection note added."
+                    val id = selectedId ?: return
+                    saving = true
+                    scope.launch {
+                        try {
+                            repository.saveNote(id, note, command.rawText)
+                            refreshRecords()
+                            voiceMessage = "Inspection note saved locally."
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { voiceCommandError = e.message ?: "Note save failed" }
+                        finally { saving = false }
+                        uploadPending()
+                    }
                 }
             }
 
@@ -288,6 +372,51 @@ fun FieldCaptureScreen(
                 OutlinedButton(onClick = { healthAttempt++ }, enabled = backendStatus != "Checking...") {
                     Text("Check Connection")
                 }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Inspection Jobs", style = MaterialTheme.typography.titleLarge)
+                OutlinedTextField(value = propertyName, onValueChange = { propertyName = it },
+                    label = { Text("Property / job name") }, modifier = Modifier.fillMaxWidth())
+                Button(enabled = initialized && !saving && !isCapturing && !isAnalyzing && !isListening && propertyName.isNotBlank(), onClick = {
+                    saving = true
+                    scope.launch {
+                        try {
+                            val job = repository.createJob(propertyName)
+                            jobs = repository.getJobs()
+                            selectedId = job.jobId
+                            savedRecordId = null
+                            cameraManager.clearCapturedPhoto()
+                            captureContext = null
+                            propertyName = ""
+                            refreshRecords()
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { storageError = e.message ?: "Job creation failed" }
+                        finally { saving = false }
+                    }
+                }) { Text("Create Job") }
+                jobs.forEach { job ->
+                    OutlinedButton(enabled = job.status == "ACTIVE" && job.jobId != selectedId && !saving && !isCapturing && !isAnalyzing && !isListening,
+                        onClick = {
+                            selectedId = job.jobId
+                            savedRecordId = null
+                            cameraManager.clearCapturedPhoto()
+                            captureContext = null
+                            records = emptyList()
+                            scope.launch { refreshRecords() }
+                        }) { Text(if (job.jobId == selectedId) "Selected: ${job.propertyName}" else job.propertyName) }
+                }
+                Text("Saved: ${records.size} | Pending: ${records.count { it.uploadStatus == "PENDING" }} | Completed: ${records.count { it.uploadStatus == "COMPLETED" }} | Failed: ${records.count { it.uploadStatus == "FAILED" }}")
+                OutlinedButton(enabled = initialized && !uploading, onClick = { scope.launch { uploadPending() } }) {
+                    Text(if (uploading) "Uploading..." else "Retry Pending Uploads")
+                }
+                OutlinedButton(enabled = selectedId != null && !saving, onClick = {
+                    exportJobId = selectedId
+                    exportLauncher.launch("fieldcapture-${selectedId}.json")
+                }) { Text("Export Job JSON") }
+                storageError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         }
 
@@ -439,7 +568,7 @@ fun FieldCaptureScreen(
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !isListening &&
                         !isCapturing &&
-                        !isAnalyzing && !photoLoading,
+                        !isAnalyzing && !photoLoading && selectedId != null && initialized,
                     onClick = {
 
                         microphoneGranted =
@@ -795,13 +924,16 @@ fun FieldCaptureScreen(
 
                     if (photoLoading) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        Text("Extracting inspection fields with Gemini...")
+                        Text("Saving inspection locally...")
                     }
-                    photoResult?.let { ExtractionResultCard(it) }
+                    if (savedPhoto === bitmap) {
+                        Text("Saved locally. Upload status: ${records.firstOrNull { it.recordId == savedRecordId }?.uploadStatus ?: "PENDING"}")
+                        photoResult?.let { ExtractionResultCard(it) }
+                    }
                     photoError?.let {
                         Text(it, color = MaterialTheme.colorScheme.error)
                         OutlinedButton(onClick = { photoAttempt++ }, enabled = !photoLoading) {
-                            Text("Retry Extraction")
+                            Text("Retry Local Save")
                         }
                     }
                     if (qualityResult?.accepted == true && captureContext == null) {
@@ -837,71 +969,41 @@ fun FieldCaptureScreen(
 
                     OutlinedButton(
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = !isCapturing && !isAnalyzing && !photoLoading,
+                        enabled = !isCapturing && !isAnalyzing && !photoLoading && selectedId != null && initialized,
                         onClick = {
 
                             cameraManager.clearCapturedPhoto()
                             captureContext = null
                         }
                     ) {
-                        Text("Discard Photo")
+                        Text("Clear Preview (saved records retained)")
                     }
                 }
             }
         }
 
-        // Inspection notes
-
-        Card(
-            modifier = Modifier.fillMaxWidth()
-        ) {
-
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-
-                Text(
-                    text = "Inspection Notes",
-                    style = MaterialTheme.typography.titleLarge
-                )
-
-                Text("Total notes: ${inspectionNotes.size}")
-
-                if (inspectionNotes.isEmpty()) {
-
-                    Text(
-                        "No inspection notes recorded yet."
-                    )
-
-                } else {
-
-                    inspectionNotes.forEachIndexed { index, note ->
-
-                        HorizontalDivider()
-
-                        Text(
-                            text = "Note ${index + 1}",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-
-                        Text(note)
-                        if (notePending[index] == true) {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                            Text("Structuring note...")
-                        }
-                        noteResults[index]?.let { ExtractionResultCard(it) }
-                        noteErrors[index]?.let {
-                            Text(it, color = MaterialTheme.colorScheme.error)
-                            OutlinedButton(onClick = { extractNoteAt(index) }) { Text("Retry Note") }
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Saved Inspection Records", style = MaterialTheme.typography.titleLarge)
+                if (records.isEmpty()) Text("No records saved for this job.")
+                records.forEach { record ->
+                    HorizontalDivider()
+                    Text("${record.captureType} | ${record.uploadStatus}", style = MaterialTheme.typography.titleMedium)
+                    record.room?.let { Text("Room: $it") }
+                    record.surface?.let { Text("Surface: $it") }
+                    record.originalNote?.let { Text(it) }
+                    record.lastError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    record.extractionJson?.let { raw ->
+                        val result = runCatching { JSONObject(raw) }.getOrNull()
+                        if (result != null) {
+                            ExtractionResultCard(result)
+                            EstimateMapper.mapExtraction(result).forEach { item ->
+                                Text("${item.code}: ${item.description} (review required)")
+                            }
                         }
                     }
                 }
-
-                Text(
-                    text = "Notes are temporarily stored in memory.",
-                    style = MaterialTheme.typography.bodySmall
-                )
+                Text("Records are stored locally on this device.")
             }
         }
 
